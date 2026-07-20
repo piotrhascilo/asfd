@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""
+Append a value to a Jira Cloud "Select List" (dropdown) custom field.
+
+In Jira Cloud a dropdown's choices are stored as *options* inside a *context*
+attached to the custom field. "Appending a value" therefore means POSTing a new
+option to that field's context.
+
+Auth: Basic auth with an Atlassian API token (email + token). This is the
+recommended approach for scripts. The account that owns the token must have the
+"Administer Jira" global permission, since managing custom field options is an
+admin operation.
+
+Docs:
+  https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-custom-field-options/
+
+Usage:
+  export JIRA_BASE_URL="https://your-domain.atlassian.net"
+  export JIRA_EMAIL="you@example.com"
+  export JIRA_API_TOKEN="xxxxxxxx"          # create at id.atlassian.com/manage-profile/security/api-tokens
+  python append_jira_dropdown_option.py "1.2.3"
+
+  # optional overrides:
+  #   --field "SW_VERSION_FOUND"   (defaults to the FIELD_NAME constant below)
+  #   --context 10123              (pin a specific context id, skips auto-detect)
+"""
+
+import argparse
+import os
+import sys
+
+import requests
+from requests.auth import HTTPBasicAuth
+
+# Field to modify. Can be the field's display name or its id (e.g. customfield_10123).
+FIELD_NAME = "SW_VERSION_FOUND"
+
+TIMEOUT = 30
+
+
+def get_config():
+    base_url = os.environ.get("JIRA_BASE_URL", "").rstrip("/")
+    email = os.environ.get("JIRA_EMAIL", "")
+    token = os.environ.get("JIRA_API_TOKEN", "")
+
+    missing = [
+        name
+        for name, val in (
+            ("JIRA_BASE_URL", base_url),
+            ("JIRA_EMAIL", email),
+            ("JIRA_API_TOKEN", token),
+        )
+        if not val
+    ]
+    if missing:
+        sys.exit(f"Missing required environment variable(s): {', '.join(missing)}")
+
+    return base_url, HTTPBasicAuth(email, token)
+
+
+def request(method, base_url, auth, path, **kwargs):
+    url = f"{base_url}{path}"
+    resp = requests.request(
+        method,
+        url,
+        auth=auth,
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        timeout=TIMEOUT,
+        **kwargs,
+    )
+    if not resp.ok:
+        # Surface Jira's error body — it usually explains permission/validation issues.
+        sys.exit(
+            f"{method} {path} -> {resp.status_code}\n{resp.text}"
+        )
+    return resp.json() if resp.text else {}
+
+
+def resolve_field_id(base_url, auth, field):
+    """Return the customfield_XXXXX id given a display name or id."""
+    if field.startswith("customfield_"):
+        return field
+
+    fields = request("GET", base_url, auth, "/rest/api/3/field")
+    matches = [f for f in fields if f.get("name") == field]
+
+    if not matches:
+        sys.exit(f'No custom field named "{field}" was found.')
+    if len(matches) > 1:
+        ids = ", ".join(f["id"] for f in matches)
+        sys.exit(
+            f'Multiple fields named "{field}" found ({ids}). '
+            f"Pass the exact customfield_ id via --field instead."
+        )
+    return matches[0]["id"]
+
+
+def resolve_context_id(base_url, auth, field_id):
+    """Return the single context id for the field, or exit if it's ambiguous."""
+    data = request(
+        "GET", base_url, auth, f"/rest/api/3/field/{field_id}/context"
+    )
+    contexts = data.get("values", [])
+
+    if not contexts:
+        sys.exit(f"Field {field_id} has no contexts to add options to.")
+    if len(contexts) > 1:
+        listed = ", ".join(f'{c["id"]} ({c["name"]})' for c in contexts)
+        sys.exit(
+            f"Field {field_id} has multiple contexts: {listed}. "
+            f"Pin one with --context <id>."
+        )
+    return contexts[0]["id"]
+
+
+def existing_option_values(base_url, auth, field_id, context_id):
+    """Return the set of option values already present (handles pagination)."""
+    values = set()
+    start_at = 0
+    while True:
+        data = request(
+            "GET",
+            base_url,
+            auth,
+            f"/rest/api/3/field/{field_id}/context/{context_id}/option"
+            f"?startAt={start_at}&maxResults=100",
+        )
+        for opt in data.get("values", []):
+            values.add(opt["value"])
+        if data.get("isLast", True):
+            break
+        start_at += data.get("maxResults", 100)
+    return values
+
+
+def append_option(base_url, auth, field_id, context_id, value):
+    payload = {"options": [{"value": value, "disabled": False}]}
+    result = request(
+        "POST",
+        base_url,
+        auth,
+        f"/rest/api/3/field/{field_id}/context/{context_id}/option",
+        json=payload,
+    )
+    created = result.get("options", [])
+    if created:
+        opt = created[0]
+        print(f'Added option "{opt["value"]}" (id {opt["id"]}).')
+    else:
+        print("Request succeeded but no option was returned.")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Append a value to a Jira Cloud dropdown (Select List) custom field."
+    )
+    parser.add_argument("value", help="The option value to append to the dropdown.")
+    parser.add_argument(
+        "--field",
+        default=FIELD_NAME,
+        help=f'Field display name or id (default: "{FIELD_NAME}").',
+    )
+    parser.add_argument(
+        "--context",
+        type=int,
+        default=None,
+        help="Context id to target. Auto-detected if the field has exactly one context.",
+    )
+    args = parser.parse_args()
+
+    base_url, auth = get_config()
+
+    field_id = resolve_field_id(base_url, auth, args.field)
+    context_id = args.context or resolve_context_id(base_url, auth, field_id)
+
+    # Keep it idempotent: don't create a duplicate if the value already exists.
+    if args.value in existing_option_values(base_url, auth, field_id, context_id):
+        print(f'Option "{args.value}" already exists on {field_id} '
+              f"(context {context_id}); nothing to do.")
+        return
+
+    append_option(base_url, auth, field_id, context_id, args.value)
+
+
+if __name__ == "__main__":
+    main()
